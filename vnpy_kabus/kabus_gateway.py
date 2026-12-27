@@ -62,9 +62,13 @@ SYMBOL_NK225_MONTH         = f"nk-{NK225_MONTH}"
 SYMBOL_NK225_MONTH2        = f"nk-{NK225_MONTH2}"
 
 # 日経平均VI指数
-NVI_CODE                  = "NVI"  # 日経平均VI指数
-NVI_MONTH                 = "vin1"  # future
+NVI_CODE                  = "NVI"  # 日経平均VI指数(NVI-E)
+NVI_MONTH                 = "vin1"  # 日経平均VI指数
 SYMBOL_NVI_MONTH          = f"nk-{NVI_MONTH}"
+
+NVI_CODE_M1               = "NVI_M1"  # 日経平均VI指数(NVI-E)
+NVI_MONTH_M1              = "vim1"  # 日経平均VI指数 month1
+SYMBOL_NVI_MONTH_M1       = f"nk-{NVI_MONTH_M1}"
 
 # VIX指数
 VIX_CODE                  = "VIX"  # 日経平均VI指数
@@ -1783,6 +1787,7 @@ class KabusWebsocketApi(WebsocketClient):
 
         if tick.last_price:
             tick.n225_vi = self.gateway.rest_rakuten_api.n225_vi
+            tick.n225_vi_m1 = self.gateway.rest_rakuten_api.n225_vi_m1
             self.gateway.on_tick(copy(tick))
 
     # Database历史Tick数据模拟实盘行情
@@ -1893,11 +1898,12 @@ class RakutenRestApi(RestClient):
         self.atm_price: int = 0
         self.atm_price2: int = 0
         self.n225_vi: float = 0.0
+        self.n225_vi_m1: float = 0.0
 
         # 日経225先物・オプション取得リスト
         self.symbol_settings: list = [
             f"{NVI_CODE}-{NVI_MONTH}",
-            f"{VIX_CODE}-{VIX_MONTH}"
+            f"{NVI_CODE_M1}-{NVI_MONTH_M1}"
         ]
         self.queried_symbol_settings: list = []
         # 登録をやり直した回数。無限に投げ直さないための歯止め。
@@ -2186,10 +2192,10 @@ class RakutenRestApi(RestClient):
         # split the string into parts
         parts = symbol_setting.split("-")
         code = parts[0]  # NK225mini, NK225op, NVI
-        month = parts[1]  # 2506, vin1
+        month = parts[1]  # 2506, vin1, vim1
 
         # DerivMonth: 限月はyyyyMM形式で指定します。0を指定した場合、直近限月となります。
-        deriv_month = month[0:2] + "-" + month[2:4]  # '26-01'
+        deriv_month = month[0:2] + "-" + month[2:4]  # '26-01', 'vi-n1', 'vi-m1'
         if code in ['NK225', 'NK225mini', 'NK225micro']:
             op_type               = "F"        # Future
             op_strike_price       = "0"
@@ -2199,6 +2205,9 @@ class RakutenRestApi(RestClient):
         elif code in ['NVI']:
             op_type               = "V"        # Volatility Index
             op_strike_price       = "0"
+        elif code in ['NVI_M1']:
+            op_type               = "V"        # Volatility Index
+            op_strike_price       = "1"
         elif code in ['VIX']:
             op_type               = "V"        # VIX Index
             op_strike_price       = "0"
@@ -2817,9 +2826,15 @@ class RakutenWebsocketApi(WebsocketClient):
                 #     self.gateway.rest_rakuten_api.n225_vi = tick.last_price
                 #     tick.n225_vi = tick.last_price
                 #     self.gateway.on_tick(copy(tick))
+        elif symbol == SYMBOL_NVI_MONTH_M1:
+            if tick.last_price:
+                self.gateway.rest_rakuten_api.n225_vi_m1 = tick.last_price
+                tick.n225_vi_m1 = tick.last_price
+                self.gateway.on_tick(copy(tick))
         else:
             if tick.last_price:
                 tick.n225_vi = self.gateway.rest_rakuten_api.n225_vi
+                tick.n225_vi_m1 = self.gateway.rest_rakuten_api.n225_vi_m1
                 self.gateway.on_tick(copy(tick))
 
 
