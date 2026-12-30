@@ -44,6 +44,8 @@ from vnpy_optionmaster.base import EVENT_OPTION_INSTRUMENT_REMOVE
 from vnpy_websocket import WebsocketClient
 from vnpy_rest import Request, RestClient
 
+from . import vi_calculator
+
 # 中国时区
 CHINA_TZ = pytz.timezone("Asia/Shanghai")
 JAPAN_TZ = pytz.timezone("Asia/Tokyo")
@@ -86,11 +88,11 @@ NK225_WEEKLY_OP_WEEK      = 1       # option weekly
 
 # 権利行使価格をATMから上下いくつまで取るか。コール側（ATMより上）と
 # プット側（ATMより下）を別々に決められる。1000円刻みで作る。
-NK225_OP_STRIKE_SCOPE2_CALL  = 5000     # 1限月 コール側
-NK225_OP_STRIKE_SCOPE2_PUT   = 9000     # 1限月 プット側
+NK225_OP_STRIKE_SCOPE_CALL  = 8000     # 1限月 コール側
+NK225_OP_STRIKE_SCOPE_PUT   = 14000     # 1限月 プット側
 
-NK225_OP_STRIKE_SCOPE_CALL = 11000    # 2限月 コール側
-NK225_OP_STRIKE_SCOPE_PUT  = 15000    # 2限月 プット側
+NK225_OP_STRIKE_SCOPE2_CALL = 8000    # 2限月 コール側
+NK225_OP_STRIKE_SCOPE2_PUT  = 10000    # 2限月 プット側
 
 # kabus の時価PUSHは登録50銘柄まで。上の SCOPE はその枠に収まる幅にしてある。
 # そこに入らない外側のウィングは、Excelの楽天RSSシートから受ける（アドインが
@@ -108,6 +110,10 @@ MAX_REGISTER_RETRY: int = 3
 # 建玉残高を楽天RSSから引き直す間隔（秒）。JPXが引け後に1日1回出す値なので、
 # 細かく引く意味は無い。起動直後に1回、あとはこの間隔で十分。
 OPEN_INTEREST_INTERVAL: int = 300
+
+# 楽天RSSを使わないとき、kabus の気配からVIを計算し直す間隔（秒）。
+# アドインの配信間隔に合わせてある。
+VI_INTERVAL: float = 2.0
 
 # 流量制限（429 / 4001006 API実行回数エラー）で弾かれたときの投げ直し。
 # これは「枠が埋まった」のではなく「投げすぎ」なので、待てば必ず通る。
@@ -269,6 +275,8 @@ class KabusGateway(BaseGateway):
             self.ws_rakuten_api.connect(key)
         else:
             self.write_log("[__] 楽天RSSは使いません（kabusの50銘柄のみ）")
+            # VIもRSSから来ないので、kabus の気配から自分で計算する。
+            self.ws_api.vi_engine.start()
 
         if not self.disable_kabus:
             self.rest_api.connect(key)
@@ -1515,6 +1523,160 @@ class KabusRestApi(RestClient):
 
 
 
+class KabusViEngine:
+    """kabus の気配から日経VIを計算し、楽天RSSの代わりに配信する。
+
+    銘柄（nk-vin1 / nk-vim1）、契約、ティックの中身は RakutenWebsocketApi が
+    流すものと同じにしてあるので、受け取る側は供給元を区別しなくてよい。
+    楽天RSSを使う設定のときは start() されず、何もしない。
+
+    気配の更新も計算も kabus の Websocket スレッドだけで行う。
+    """
+
+    def __init__(self, gateway: KabusGateway) -> None:
+        """构造函数"""
+        self.gateway: KabusGateway = gateway
+        self.active: bool = False
+        self.quotes: Dict[str, vi_calculator.Quote] = {}
+        self.last_time: float = 0
+        # ログを一度だけ出すための印
+        self.started_symbols: Set[str] = set()
+        self.error_logged: bool = False
+
+    def start(self) -> None:
+        """契約を出して計算を始める。"""
+        for symbol, name in (
+            (SYMBOL_NVI_MONTH, "NVI-E"),
+            (SYMBOL_NVI_MONTH_M1, "NVI-M1"),
+        ):
+            contract: ContractData = ContractData(
+                symbol=symbol,
+                exchange=Exchange.JPX,
+                name=name,
+                pricetick=5.0,
+                size=1,
+                min_volume=1,
+                product=Product.FUTURES,
+                net_position=False,
+                history_data=False,
+                gateway_name=self.gateway.gateway_name,
+            )
+            contract.option_underlying = symbol
+            symbol_contract_map[symbol] = contract
+            self.gateway.on_contract(contract)
+
+        self.active = True
+        self.gateway.write_log("[__] 日経VIは kabus の気配から計算します")
+
+    def on_packet(self, symbol: str, packet: dict) -> None:
+        """気配を覚え、間隔が空いていれば計算し直す。"""
+        if not self.active:
+            return
+
+        # ここで例外を出すと、肝心の先物・オプションのティックまで止まる。
+        try:
+            self.quotes.setdefault(symbol, vi_calculator.Quote()).update(packet)
+
+            now: float = time.monotonic()
+            if now - self.last_time < VI_INTERVAL:
+                return
+            self.last_time = now
+            self.calculate()
+        except Exception:
+            if not self.error_logged:
+                self.error_logged = True
+                self.gateway.write_log(
+                    "[NG] VI計算で例外: " + traceback.format_exc(limit=3)
+                )
+
+    def calculate(self) -> None:
+        """2つのVIを計算して配信する。出せないものは前回の値のまま。"""
+        self.drop_unregistered()
+
+        future1 = self.quotes.get(SYMBOL_NK225_MONTH)
+        if future1 is None:
+            return
+        now: datetime = datetime.now(JAPAN_TZ).replace(tzinfo=None)
+
+        t1: float = vi_calculator.years_to_expiry(NK225_OP_MONTH, now)
+        variance1: float = vi_calculator.term_variance(
+            self.get_options(NK225_OP_MONTH), future1.month1_future_price(), t1
+        )
+        if not variance1:
+            return
+        self.publish(
+            SYMBOL_NVI_MONTH_M1, "NVI-M1", vi_calculator.single_term_vi(variance1)
+        )
+
+        future2 = self.quotes.get(SYMBOL_NK225_MONTH2)
+        if future2 is None:
+            return
+        t2: float = vi_calculator.years_to_expiry(NK225_OP_MONTH2, now)
+        variance2: float = vi_calculator.term_variance(
+            self.get_options(NK225_OP_MONTH2), future2.month2_future_price(), t2
+        )
+        self.publish(
+            SYMBOL_NVI_MONTH, "NVI-E",
+            vi_calculator.interpolate_vi(variance1, variance2, t1, t2)
+        )
+
+    def drop_unregistered(self) -> None:
+        """登録を外したオプションの気配を捨てる（もう更新されないため）。"""
+        rest_api: KabusRestApi = self.gateway.rest_api
+        registered: set = set(rest_api.queried_symbol_settings)
+        for symbol in list(self.quotes):
+            if symbol in (SYMBOL_NK225_MONTH, SYMBOL_NK225_MONTH2):
+                continue
+            if rest_api.get_setting_from_symbol(symbol) not in registered:
+                del self.quotes[symbol]
+
+    def get_options(self, month: int) -> dict:
+        """この限月の、使える気配の仲値。{(行使価格, "C"/"P"): 仲値}"""
+        options: dict = {}
+        for symbol, quote in self.quotes.items():
+            parts: list = symbol.split("-")     # nk-2701-C-68000
+            if len(parts) != 4 or parts[1] != str(month):
+                continue
+            mid: float = quote.option_mid()
+            if mid:
+                options[(float(parts[3]), parts[2])] = mid
+        return options
+
+    def publish(self, symbol: str, name: str, value: float) -> None:
+        """最新値を覚えて（先物・オプションのティックに載る）、VIのティックを流す。"""
+        value = round(value, 2)
+        if not value:
+            return
+
+        tick: TickData = TickData(
+            gateway_name=self.gateway.gateway_name,
+            symbol=symbol,
+            exchange=Exchange.JPX,
+            datetime=datetime.now(JAPAN_TZ),
+            name=name,
+            open_price=value,
+            high_price=value,
+            low_price=value,
+            pre_close=value,
+            last_price=value,
+            ask_price_1=value,
+            ask_volume_1=1,
+            bid_price_1=value,
+            bid_volume_1=1,
+        )
+        if symbol == SYMBOL_NVI_MONTH:
+            self.gateway.rest_rakuten_api.n225_vi = value
+            tick.n225_vi = value
+        else:
+            self.gateway.rest_rakuten_api.n225_vi_m1 = value
+            tick.n225_vi_m1 = value
+
+        if symbol not in self.started_symbols:
+            self.started_symbols.add(symbol)
+            self.gateway.write_log(f"[OK] {name} 計算開始: {value}")
+        self.gateway.on_tick(tick)
+
+
 class KabusWebsocketApi(WebsocketClient):
     """FTX交易Websocket API"""
 
@@ -1532,6 +1694,8 @@ class KabusWebsocketApi(WebsocketClient):
         # （0 に落とすと、約定の無い行使価格の出来高が消えてしまう）。
         self.last_trading_volume: Dict[str, float] = {}
         self.last_trading_value: Dict[str, float] = {}
+
+        self.vi_engine: KabusViEngine = KabusViEngine(gateway)
 
         self.start_time = datetime.utcnow().date()
         self.count = 0
@@ -1660,6 +1824,8 @@ class KabusWebsocketApi(WebsocketClient):
         if symbol is None:
             self.gateway.write_log(f"[NG] 推送数据 銘柄コード変換：{symbol_kbs}")
             return
+
+        self.vi_engine.on_packet(symbol, packet)
 
         # if symbol != self.gateway.rest_api.trading_future_symbol:
         #     print(f"on_packet: {packet}")
